@@ -1,0 +1,80 @@
+# Drop this in as .github/workflows/deploy.yml in skiotha/malizia.
+# On every push to main: typecheck + test, then deploy to the nagara.team VPS
+# over SSH. The deploy key can only run /usr/local/bin/deploy-malizia there
+# (forced command, no shell, no forwarding).
+#
+# Required repository secret:
+#   NAGARA_MALIZIA_DEPLOY_KEY  - private key matching the "github-actions-malizia-deploy" public key
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time; a newer push waits instead of cancelling a running deploy.
+concurrency:
+  group: deploy-malizia
+  cancel-in-progress: false
+
+env:
+  DEPLOY_HOST: 77.239.101.168
+  DEPLOY_PORT: "1032"
+  DEPLOY_USER: deploy
+  # Pinned ED25519 host key of nagara.team's VPS (SHA256:5yFyOnakSuByx0Hnch+fSgAVzwzk0/+ZSN5MYWzhe4k)
+  DEPLOY_HOST_KEY: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGaOKZ32qtvSn9YIgtKJpxUDKxkdOtNnV8AxfYMY2SCp"
+
+jobs:
+  test:
+    name: Typecheck and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      # Installs @types/node (the only devDependency).
+      - run: npm ci
+
+      # typescript is not a devDependency yet; fetch it just for the check.
+      # (Adding `typescript` to devDependencies would let this be plain `npm run typecheck`.)
+      - name: Typecheck
+        run: npx --yes -p typescript@5 tsc -p tsconfig.json
+
+      - name: Test
+        run: npm test
+
+  deploy:
+    name: Deploy to nagara.team
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare SSH
+        env:
+          DEPLOY_KEY: ${{ secrets.NAGARA_MALIZIA_DEPLOY_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '[%s]:%s %s\n' "$DEPLOY_HOST" "$DEPLOY_PORT" "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+
+      - name: Deploy
+        run: |
+          ssh -T \
+            -p "$DEPLOY_PORT" \
+            -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=$HOME/.ssh/known_hosts \
+            -o ConnectTimeout=20 \
+            "$DEPLOY_USER@$DEPLOY_HOST"
+
+      - name: Clean up key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
